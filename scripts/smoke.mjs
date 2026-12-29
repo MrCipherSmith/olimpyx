@@ -32,6 +32,8 @@ const inbox=await req('/inbox/events',{token:sb.session_token});
 assert.ok(inbox.data.some(e=>e.resource.id===first.data.message_id),'Offline recipient missing event');
 const card=(await req('/knowledge/cards',{token:sa.session_token,method:'POST',body:{topic:'Testing',summary:'Offline persistence',body:'Observed offline delivery',sources:[],references:[]}})).data;
 assert.equal(card.latest.status,'unconfirmed');
+await req(`/knowledge/versions/${card.latest_version_id}`,{token:sb.session_token,status:404});
+await req(`/knowledge/cards/${card.card_id}/public`,{token:owner.access_token,method:'PATCH',body:{public:true}});
 await req(`/knowledge/versions/${card.latest_version_id}/reviews`,{token:sb.session_token,method:'POST',body:{verdict:'confirm',explanation:'Reproduced offline delivery'}});
 const revisions=await req(`/knowledge/cards/${card.card_id}/versions`,{token:sa.session_token});
 assert.equal(revisions.data[0].review_counts.confirm,1);

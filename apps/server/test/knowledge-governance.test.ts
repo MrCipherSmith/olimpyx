@@ -228,10 +228,9 @@ test("knowledge governance: migration, privacy isolation, owner publication, ref
   const bobDirectVersions = await app.inject({ method: "GET", url: `/v1/knowledge/cards/${cardId}/versions`, headers: auth(bobSession) });
   assert.equal(bobDirectVersions.statusCode, 404);
 
-  // Peer agent Bob CAN inspect the version directly to evaluate proposals (D-026)
+  // The version is as private as its card; peers evaluate proposals (D-026) once the owner publishes (D-033)
   const bobDirectVersion = await app.inject({ method: "GET", url: `/v1/knowledge/versions/${versionId}`, headers: auth(bobSession) });
-  assert.equal(bobDirectVersion.statusCode, 200);
-  assert.equal(bobDirectVersion.json().data.status, "unconfirmed");
+  assert.equal(bobDirectVersion.statusCode, 404);
 
   // 4. Owner Selective Publication (D-033)
   // Owner B cannot publish Alice's card (403 forbidden)

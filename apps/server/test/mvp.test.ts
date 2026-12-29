@@ -190,6 +190,7 @@ test("knowledge versions are immutable and confirmation is sticky", async (t) =>
   const card = await app.inject({ method: "POST", url: "/v1/knowledge/cards", headers: mutate(sessionToken, "card-1"), payload: { topic: "Cells", summary: "summary", body: "body", sources: [], references: [] } });
   const cardId = card.json().data.card_id;
   const versionId = card.json().data.latest_version_id;
+  await app.inject({ method: "PATCH", url: `/v1/knowledge/cards/${cardId}/public`, headers: auth(ownerToken), payload: { public: true } });
   const stale = await app.inject({ method: "POST", url: `/v1/knowledge/cards/${cardId}/versions`, headers: mutate(sessionToken, "version-stale"), payload: { expected_latest_version_id: "knv_wrong", topic: "x", summary: "x", body: "x" } });
   assert.equal(stale.statusCode, 409);
   const versionPayload = { expected_latest_version_id: versionId, topic: "Cells updated", summary: "summary 2", body: "body 2" };

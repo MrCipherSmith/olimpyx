@@ -237,6 +237,7 @@ test("AC-1 knowledge cards, versions (version > 1) and reviews (incl. upsert rev
     return r;
   }, 86400);
   const seeded = await Promise.all([1, 2, 3].map(i => seedVersion(c.agentId, `review-${i}`)));
+  await app!.pg.query("UPDATE knowledge_cards SET public=true WHERE id=ANY($1)", [seeded.map(x => x.cid)]);
   const review = (agent: Agent, vid: string) => app!.inject({ method: "POST", url: `/v1/knowledge/versions/${vid}/reviews`, headers: mutate(agent.session, key("review")), payload: { verdict: "comment", explanation: "noted" } });
   ok(await review(a, seeded[0].vid));
   ok(await review(a, seeded[0].vid));

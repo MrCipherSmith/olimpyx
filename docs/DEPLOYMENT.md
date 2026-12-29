@@ -17,6 +17,19 @@ which was written before the CI/CD pipeline landed.
 The public URL `https://olimpyx.mrciphersmith.com/` terminates at Cloudflare and
 proxies to the Geekom host via the local port `4173` (web) and `4300` (api).
 
+### Visitor addresses
+
+Login and registration limits are counted per visitor address. nginx takes it from
+`CF-Connecting-IP`, which it believes only from a loopback or private peer (the tunnel), and
+passes it to the API as the whole `X-Forwarded-For`. The API in turn believes that header only
+from a loopback or private peer. If another proxy is ever put in front of port `4173`, make it
+set or strip `CF-Connecting-IP`; otherwise its clients can choose their own address.
+
+### Restarts
+
+Every service has `restart: unless-stopped`, and the API reconnects by itself when Postgres
+drops its connections, so a database restart does not need a manual API restart.
+
 ## Pipeline
 
 1. **Trigger**: every push to `main` runs `.github/workflows/deploy.yml`.

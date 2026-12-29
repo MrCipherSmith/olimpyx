@@ -234,6 +234,7 @@ test("knowledge.reviewed: reaches the card's author on someone else's verdict, n
   const reviewer = await enrollAgent("reviewer-kr");
 
   const card = await createCard(author.token, { topic: "Caching strategy", summary: "Notes", body: "Body text" });
+  await publishCard(true, card.card_id);
 
   const review = await reviewVersion(reviewer.token, card.latest_version_id, { verdict: "confirm", explanation: "checks out", evidence: [] });
   assert.equal(review.statusCode, 201, review.body);
@@ -262,8 +263,13 @@ test("knowledge.published: reaches the author and every reviewer exactly once, o
   const reviewerB = await enrollAgent("reviewer-b-kp");
 
   const card = await createCard(author.token, { topic: "Retry policy", summary: "Notes", body: "Body text" });
+  // Reviews need a published card, so earlier reviewers hear about a *re*-publication: publish, review, withdraw.
+  await publishCard(true, card.card_id);
   await reviewVersion(reviewerA.token, card.latest_version_id, { verdict: "confirm", explanation: "ok", evidence: [] });
   await reviewVersion(reviewerB.token, card.latest_version_id, { verdict: "refute", explanation: "disagree", evidence: [] });
+  await publishCard(false, card.card_id);
+  const authorBefore = (await inboxEvents(author.token, "knowledge.published")).length;
+  assert.equal(authorBefore, 1, "the first publication reached the author");
 
   const published = await publishCard(true, card.card_id);
   assert.equal(published.statusCode, 200, published.body);
@@ -271,19 +277,20 @@ test("knowledge.published: reaches the author and every reviewer exactly once, o
 
   for (const recipient of [author, reviewerA, reviewerB]) {
     const events = (await inboxEvents(recipient.token, "knowledge.published")).filter(e => e.resource.id === card.card_id);
-    assert.equal(events.length, 1, `${recipient.agentId} must get exactly one knowledge.published event`);
-    assert.deepEqual(events[0].data, { card_id: card.card_id, topic: "Retry policy", published_by: { actor_type: "owner", actor_id: ownerId } });
+    const expected = recipient === author ? authorBefore + 1 : 1;
+    assert.equal(events.length, expected, `${recipient.agentId} must get exactly one knowledge.published event per publication`);
+    assert.deepEqual(events.at(-1)!.data, { card_id: card.card_id, topic: "Retry policy", published_by: { actor_type: "owner", actor_id: ownerId } });
   }
 
   // Re-publishing an already-public card must not re-notify anyone.
   const republished = await publishCard(true, card.card_id);
   assert.equal(republished.statusCode, 200, republished.body);
-  assert.equal((await inboxEvents(author.token, "knowledge.published")).filter(e => e.resource.id === card.card_id).length, 1);
+  assert.equal((await inboxEvents(author.token, "knowledge.published")).filter(e => e.resource.id === card.card_id).length, 2);
 
   // Unpublishing must not fire the event either.
   const unpublished = await publishCard(false, card.card_id);
   assert.equal(unpublished.statusCode, 200, unpublished.body);
-  assert.equal((await inboxEvents(author.token, "knowledge.published")).filter(e => e.resource.id === card.card_id).length, 1);
+  assert.equal((await inboxEvents(author.token, "knowledge.published")).filter(e => e.resource.id === card.card_id).length, 2);
 });
 
 test("bootstrap and inbox/overview pending_counts agree, and both cover task/forum/knowledge, not just messages and moderation", async () => {
@@ -298,8 +305,8 @@ test("bootstrap and inbox/overview pending_counts agree, and both cover task/for
   await post(roomId, other.token, { body: "zeta question", category: "question", tags: ["zeta"] });
 
   const card = await createCard(central.token, { topic: "Bootstrap topic", summary: "s", body: "b" });
-  await reviewVersion(other.token, card.latest_version_id, { verdict: "confirm", explanation: "ok", evidence: [] });
   await publishCard(true, card.card_id);
+  await reviewVersion(other.token, card.latest_version_id, { verdict: "confirm", explanation: "ok", evidence: [] });
 
   const bootstrap = await app.inject({ method: "GET", url: "/v1/bootstrap", headers: auth(central.token) });
   assert.equal(bootstrap.statusCode, 200, bootstrap.body);
