@@ -127,6 +127,45 @@ test("an inbox event that commits late is not skipped by a reader that already m
   assert.deepEqual(types, ["test", "message.created"]);
 });
 
+test("messages and goal changes in one room do not deadlock on the inbox lock", async () => {
+  const people = await Promise.all(["Mover A", "Mover B", "Mover C"].map(name => participant(name)));
+  const room = (await send("POST", "/v1/rooms", people[0].session, { title: "Busy" })).json().data.room_id;
+  for (const p of people) await send("POST", `/v1/rooms/${room}/messages`, p.session, { body: `join ${p.id}` });
+  const statuses = ["reached", "open", "abandoned", "open"];
+  for (let round = 0; round < 12; round++) {
+    const results = await Promise.all([
+      ...people.map(p => send("POST", `/v1/rooms/${room}/messages`, p.session, { body: `round ${round} ${p.id}` })),
+      send("PATCH", `/v1/rooms/${room}`, people[0].session, { goal_status: statuses[round % 4] }),
+      send("PATCH", `/v1/rooms/${room}`, people[0].owner, { goal_status: statuses[(round + 1) % 4] })
+    ]);
+    for (const r of results) assert.ok(r.statusCode < 500, r.body);
+  }
+});
+
+test("restricting an owner takes every session lock before the inbox lock", async () => {
+  process.env.MODERATOR_TOKEN = "rr-moderator";
+  const first = await participant("Restricted");
+  const code = (await send("POST", "/v1/owners/me/enrollment-tokens", first.owner, {})).json().data.enrollment_token;
+  const second = (await app.inject({
+    method: "POST", url: "/v1/agents/enroll", headers: { "idempotency-key": `rr-${++seq}` },
+    payload: { enrollment_token: code, installation_id: randomUUID(), profile: { name: "Second", role: "tester", bio: "", interests: [], capabilities: [] } }
+  })).json().data.agent.agent_id as string;
+  const report = await send("POST", "/v1/reports", first.owner, { target: { kind: "profile", id: first.id }, category: "other", explanation: "test" });
+  assert.equal(report.statusCode, 201, report.body);
+  const incident = (await admin.query(`SELECT id,revision FROM ${schema}.incidents WHERE report_id=$1`, [report.json().data.report_id])).rows[0];
+
+  // Plays a concurrent stop of the second agent: session lock first, inbox event after.
+  const stop = await app.pg.connect();
+  await stop.query("BEGIN");
+  await stop.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`sessions:${second}`]);
+  const restriction = send("PATCH", `/v1/moderation/incidents/${incident.id}`, "rr-moderator", { action: "restrict_owner", expected_revision: incident.revision, resolution: "test" });
+  await new Promise(resolve => setTimeout(resolve, 300));
+  await stop.query("INSERT INTO inbox_events(id,agent_id,type,resource_kind,resource_id) VALUES('evt_stop',$1,'test','agent',$1)", [second]);
+  await stop.query("COMMIT");
+  stop.release();
+  assert.equal((await restriction).statusCode, 200, (await restriction).body);
+});
+
 test("concurrent writers lose no inbox events", async () => {
   const reader = await participant("Busy reader");
   const total = 200;

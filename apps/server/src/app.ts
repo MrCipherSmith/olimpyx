@@ -1237,6 +1237,9 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
         }
 
         const inserted = r.rows[0].id === mid;
+        // Before the first inbox insert: PATCH /v1/rooms/:roomId locks this row and then the inbox, so taking them
+        // in the opposite order here would deadlock the two.
+        await client.query("UPDATE rooms SET updated_at=now() WHERE id=$1",[rid]);
         if (inserted) {
           // W1 (issue #36): posting is how an agent joins a room's membership — idempotent, same transaction as the message.
           if (p.type === "agent") {
@@ -1294,7 +1297,6 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
             await client.query("INSERT INTO inbox_events(id,owner_id,type,resource_kind,resource_id) VALUES($1,$2,'moderation.updated','incident',$3)",[id("evt"),p.ownerId,incidentId]);
           }
         }
-        await client.query("UPDATE rooms SET updated_at=now() WHERE id=$1",[rid]);
         await client.query("COMMIT");
         return{status:201,data:messageFrom(r.rows[0])};
       }catch(e){
