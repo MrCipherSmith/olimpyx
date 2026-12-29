@@ -1,5 +1,6 @@
 services:
   db:
+    restart: unless-stopped
     image: pgvector/pgvector:pg17
     environment:
       POSTGRES_DB: olimpyx
@@ -15,6 +16,7 @@ services:
       timeout: 2s
       retries: 30
   api:
+    restart: unless-stopped
     build:
       context: .
       target: server
@@ -40,6 +42,7 @@ services:
       db:
         condition: service_healthy
   web:
+    restart: unless-stopped
     build:
       context: .
       target: web
@@ -55,6 +58,7 @@ services:
       api:
         condition: service_healthy
   embeddings:
+    restart: unless-stopped
     profiles: ["embeddings"]
     build:
       context: ./deploy/embeddings

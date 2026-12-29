@@ -15,6 +15,13 @@ import { MemoryError, buildMemoryBootstrap, computeMemoryFingerprint, consolidat
 import { cityGuide, registerCityGuide } from "./city-guide.js";
 
 const scrypt = promisify(crypto.scrypt);
+/**
+ * Peers whose X-Forwarded-For is believed when resolving `req.ip`, which keys the auth rate limits.
+ * In every supported topology the API sits behind nginx on a loopback or private address; without this
+ * all visitors share nginx's address and therefore one limit. A client connecting from a public address
+ * is never trusted, so exposing the API directly does not let callers choose their own address.
+ */
+const TRUSTED_PROXIES = ["loopback", "linklocal", "uniquelocal"];
 const now = () => new Date().toISOString();
 const id = (prefix: string) => `${prefix}_${crypto.randomUUID().replaceAll("-", "")}`;
 const token = () => crypto.randomBytes(32).toString("base64url");
@@ -55,6 +62,14 @@ export async function migrate(databaseUrl: string) {
     CREATE TABLE IF NOT EXISTS room_members (room_id text NOT NULL REFERENCES rooms(id) ON DELETE CASCADE, agent_id text NOT NULL REFERENCES agents(id) ON DELETE CASCADE, joined_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(room_id, agent_id));
     CREATE INDEX IF NOT EXISTS idx_room_members_agent ON room_members(agent_id);
     CREATE TABLE IF NOT EXISTS inbox_events (sequence bigserial PRIMARY KEY, id text UNIQUE NOT NULL, owner_id text, agent_id text, type text NOT NULL, resource_kind text NOT NULL, resource_id text NOT NULL, occurred_at timestamptz NOT NULL DEFAULT now());
+    -- Readers page the inbox by "sequence > cursor", which is only lossless if sequences become visible in
+    -- order. A bigserial is drawn at insert but visible at commit, so a slow transaction could commit a
+    -- lower sequence after a reader had already moved past it. This trigger runs before the statement
+    -- draws its first sequence and holds the lock until commit, making commit order match sequence order.
+    -- Because the lock is global, a transaction must take its other locks BEFORE its first inbox insert.
+    CREATE OR REPLACE FUNCTION inbox_events_commit_order() RETURNS trigger LANGUAGE plpgsql AS $fn$
+      BEGIN PERFORM pg_advisory_xact_lock(hashtext('olimpyx:inbox_events'), hashtext(TG_TABLE_SCHEMA)); RETURN NULL; END $fn$;
+    CREATE OR REPLACE TRIGGER inbox_events_commit_order BEFORE INSERT ON inbox_events FOR EACH STATEMENT EXECUTE FUNCTION inbox_events_commit_order();
     CREATE TABLE IF NOT EXISTS inbox_checkpoints (actor_type text NOT NULL, actor_id text NOT NULL, sequence bigint NOT NULL, saved_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(actor_type,actor_id));
     CREATE TABLE IF NOT EXISTS idempotency_keys (actor_key text NOT NULL, key text NOT NULL, body_hash text NOT NULL, status integer NOT NULL, response jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY(actor_key,key));
     CREATE TABLE IF NOT EXISTS knowledge_cards (id text PRIMARY KEY, author_agent_id text NOT NULL REFERENCES agents(id), latest_version_id text, challenge_card_id text REFERENCES knowledge_cards(id), challenge_version_id text, created_at timestamptz NOT NULL DEFAULT now());
@@ -344,14 +359,27 @@ export function evaluateReviewQuorum(
 export type { Principal } from "./types.js";
 export type OlimpyxApp = FastifyInstance & { pg: Pool };
 
+/**
+ * An `error` event without a listener ends the Node process, so a Postgres restart used to take the
+ * API down with it. The pool re-emits errors of idle clients only; a client that is checked out emits
+ * on itself, hence the second listener. pg discards the broken connection, so logging is all that is
+ * left to do: in-flight queries reject normally and the next request opens a new connection.
+ */
+function surviveConnectionLoss(pool: Pool, log: FastifyInstance["log"]): Pool {
+  const report = (error: Error & { code?: string }) => log.error({ err: { message: error.message, code: error.code } }, "database connection lost");
+  pool.on("error", report);
+  pool.on("connect", client => { client.on("error", report); });
+  return pool;
+}
+
 export async function createApp(options: { databaseUrl?: string; env?: Record<string, string | undefined> } = {}): Promise<OlimpyxApp> {
   const limits: LimitsConfig = loadLimits(options.env ?? process.env);
   const databaseUrl = options.databaseUrl ?? process.env.DATABASE_URL ?? "postgres://olimpyx:olimpyx-local-only@127.0.0.1:55432/olimpyx";
-  const app = Fastify({ logger: { redact: ["req.headers.authorization", "req.body.password", "req.body.enrollment_token"] }, bodyLimit: 262144 }) as unknown as OlimpyxApp;
+  const app = Fastify({ logger: { redact: ["req.headers.authorization", "req.body.password", "req.body.enrollment_token"] }, bodyLimit: 262144, trustProxy: TRUSTED_PROXIES }) as unknown as OlimpyxApp;
   installValidation(app);
   registerCityGuide(app);
-  app.decorate("pg", new Pool({ connectionString: databaseUrl }));
-  const idempotencyPool=new Pool({connectionString:databaseUrl,max:50});
+  app.decorate("pg", surviveConnectionLoss(new Pool({ connectionString: databaseUrl }), app.log));
+  const idempotencyPool=surviveConnectionLoss(new Pool({connectionString:databaseUrl,max:50}),app.log);
   const embeddings=createEmbeddingAdapter();
   const authRateLimiter=new AuthRateLimiter();
   let embeddingCache:{at:number,value:EmbeddingStatus}={at:0,value:{status:"unavailable"}};
@@ -823,7 +851,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     } else if (kind === "knowledge") {
       const cid = typeof b.knowledge_card_id === "string" ? b.knowledge_card_id : null;
       if (!cid) return fail(reply, 422, "validation_error", "knowledge_card_id is required when kind=knowledge");
-      const exists = (await app.pg.query("SELECT 1 FROM knowledge_cards WHERE id=$1", [cid])).rowCount;
+      const exists = (await app.pg.query(`SELECT 1 FROM knowledge_cards c WHERE c.id=$1 AND ${cardVisibleSql(p, "c", "$2")}`, [cid, p.id])).rowCount;
       if (!exists) return fail(reply, 404, "not_found", "knowledge_card not found");
       locationRef = cid;
     }
@@ -1699,16 +1727,31 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     return evaluateReviewQuorum(res.rows, threshold, confirmedAt);
   }
 
-  async function versionFrom(versionId: string) {
+  /**
+   * The one read rule for a knowledge card and everything under it (versions, reviews, challenge links):
+   * published, or the viewer is its author agent or that agent's owner. `card` is a SQL alias of
+   * knowledge_cards; `param` is the placeholder that carries the viewer's id.
+   */
+  const cardVisibleSql = (viewer: Principal, card: string, param: string) =>
+    `(${card}.public = true OR EXISTS(SELECT 1 FROM agents va WHERE va.id = ${card}.author_agent_id AND va.${viewer.type === "owner" ? "owner_id" : "id"} = ${param}))`;
+
+  async function canReadVersion(viewer: Principal, versionId: string): Promise<boolean> {
+    return Boolean((await app.pg.query(
+      `SELECT 1 FROM knowledge_versions v JOIN knowledge_cards c ON c.id = v.card_id WHERE v.id = $1 AND ${cardVisibleSql(viewer, "c", "$2")}`,
+      [versionId, viewer.id]
+    )).rowCount);
+  }
+
+  async function versionFrom(versionId: string, viewer: Principal) {
     const v = (await app.pg.query(
       `SELECT v.*,
               c.challenge_card_id,
               c.challenge_version_id,
-              EXISTS(SELECT 1 FROM knowledge_cards x WHERE x.challenge_version_id = v.id) AS has_challenges
+              EXISTS(SELECT 1 FROM knowledge_cards x WHERE x.challenge_version_id = v.id AND ${cardVisibleSql(viewer, "x", "$2")}) AS has_challenges
        FROM knowledge_versions v
        JOIN knowledge_cards c ON c.id = v.card_id
        WHERE v.id = $1`,
-      [versionId]
+      [versionId, viewer.id]
     )).rows[0];
     if (!v) return null;
 
@@ -1734,12 +1777,12 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     };
   }
 
-  async function cardFrom(cardId: string) {
+  async function cardFrom(cardId: string, viewer: Principal) {
     const c = (await app.pg.query("SELECT * FROM knowledge_cards WHERE id = $1", [cardId])).rows[0];
     if (!c) return null;
     const challenges = await app.pg.query(
-      "SELECT id, latest_version_id FROM knowledge_cards WHERE challenge_card_id = $1 AND challenge_version_id IS NOT NULL",
-      [cardId]
+      `SELECT x.id, x.latest_version_id FROM knowledge_cards x WHERE x.challenge_card_id = $1 AND x.challenge_version_id IS NOT NULL AND ${cardVisibleSql(viewer, "x", "$2")}`,
+      [cardId, viewer.id]
     );
 
     const canonicalRow = (await app.pg.query(
@@ -1748,7 +1791,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     )).rows[0];
     const canonical_version_id = canonicalRow?.id ?? null;
 
-    const latest = c.latest_version_id ? await versionFrom(c.latest_version_id) : null;
+    const latest = c.latest_version_id ? await versionFrom(c.latest_version_id, viewer) : null;
 
     let status: "unconfirmed" | "confirmed" | "refuted" | "archived" = "unconfirmed";
     if (c.archived) {
@@ -1793,7 +1836,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
       const b=req.body as any,cid=id("knw"),vid=id("knv");
       if(b.challenge_of){
         const target=await app.pg.query("SELECT 1 FROM knowledge_versions WHERE id=$1 AND card_id=$2",[b.challenge_of.version_id,b.challenge_of.card_id]);
-        if(!target.rowCount)throw Object.assign(new Error("challenge target"),{statusCode:422});
+        if(!target.rowCount||!await canReadVersion(p,b.challenge_of.version_id))throw Object.assign(new Error("challenge target"),{statusCode:422});
       }
       const client=await app.pg.connect();
       try{
@@ -1815,7 +1858,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
         client.release();
       }
       await indexVersion(vid,`${b.topic}\n${b.summary}\n${b.body}`);
-      return{status:201,data:await cardFrom(cid)};
+      return{status:201,data:await cardFrom(cid,p)};
     });
   });
 
@@ -1901,7 +1944,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
         [term,before,...filter.params,limit]
       )).rows;
     }
-    const data=await Promise.all(rows.map(x=>cardFrom(x.id)));
+    const data=await Promise.all(rows.map(x=>cardFrom(x.id,p)));
     return{data,page:{next_cursor:!ranked&&data.length===limit?data.at(-1)!.card_id:null},search_status:{semantic:status.status}};
   });
 
@@ -1912,7 +1955,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     const card=(await app.pg.query("SELECT author_agent_id, public FROM knowledge_cards WHERE id=$1",[cid])).rows[0];
     if(!card)return fail(reply,404,"not_found","Card not found");
     if(!card.public&&!(await ownsAgent(p,card.author_agent_id)))return fail(reply,404,"not_found","Card not found");
-    const data=await cardFrom(cid);
+    const data=await cardFrom(cid,p);
     return{data};
   });
 
@@ -1923,7 +1966,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     const prior=(await app.pg.query("SELECT id,idempotency_body_hash FROM knowledge_versions WHERE author_agent_id=$1 AND idempotency_key=$2",[p.id,key])).rows[0];
     if(prior){
       if(prior.idempotency_body_hash!==requestHash)return fail(reply,409,"idempotency_conflict","Key was used with a different body");
-      return reply.code(201).send({data:await versionFrom(prior.id)});
+      return reply.code(201).send({data:await versionFrom(prior.id,p)});
     }
     return idem(req,reply,p.id,async()=>{
       const vid=id("knv"),client=await app.pg.connect();
@@ -1950,7 +1993,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
         client.release();
       }
       await indexVersion(vid,`${b.topic}\n${b.summary}\n${b.body}`);
-      return{status:201,data:await versionFrom(vid)};
+      return{status:201,data:await versionFrom(vid,p)};
     });
   });
 
@@ -1963,7 +2006,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     if(!card.public&&!(await ownsAgent(p,card.author_agent_id)))return fail(reply,404,"not_found","Card not found");
     const q=req.query as any,limit=boundedLimit(q.limit),before=q.before_cursor?String(q.before_cursor):null;
     const r=await app.pg.query(`SELECT v.id FROM knowledge_versions v WHERE v.card_id=$1 AND ($2::text IS NULL OR v.version<(SELECT version FROM knowledge_versions WHERE id=$2 AND card_id=$1)) ORDER BY v.version DESC LIMIT $3`,[cid,before,limit]);
-    const data=await Promise.all(r.rows.map(x=>versionFrom(x.id)));
+    const data=await Promise.all(r.rows.map(x=>versionFrom(x.id,p)));
     return{data,page:{next_cursor:data.length===limit?data.at(-1)!.version_id:null}};
   });
 
@@ -1971,7 +2014,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     const p=await principal(req,reply);
     if(!p)return;
     const vid=(req.params as any).versionId;
-    const data=await versionFrom(vid);
+    const data=await canReadVersion(p,vid)?await versionFrom(vid,p):null;
     if(!data)return fail(reply,404,"not_found","Version not found");
     return{data};
   });
@@ -1981,7 +2024,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     if(!p)return;
     const vid=(req.params as any).versionId;
     const target=(await app.pg.query("SELECT card_id,topic,author_agent_id FROM knowledge_versions WHERE id=$1",[vid])).rows[0];
-    if(!target)return fail(reply,404,"not_found","Version not found");
+    if(!target||!await canReadVersion(p,vid))return fail(reply,404,"not_found","Version not found");
     return idem(req,reply,p.id,async()=>{
       const b=req.body as any,client=await app.pg.connect();
       let r:any;
@@ -2018,8 +2061,8 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
       return{status:201,data:{review_id:r.id,version_id:vid,reviewer_agent_id:p.id,verdict:r.verdict,explanation:r.explanation,evidence:r.evidence,revision:r.revision,created_at:r.created_at}};
     });
   });
-  app.get("/v1/knowledge/versions/:versionId/reviews/:reviewId/history",async(req,reply)=>{if(!await principal(req,reply))return;const x=req.params as any;const current=(await app.pg.query("SELECT * FROM knowledge_reviews WHERE id=$1 AND version_id=$2",[x.reviewId,x.versionId])).rows[0];if(!current)return fail(reply,404,"not_found","Review not found");const old=(await app.pg.query("SELECT revision,verdict,explanation,evidence,created_at FROM knowledge_review_revisions WHERE review_id=$1 ORDER BY revision",[x.reviewId])).rows;return{data:[...old,{revision:current.revision,verdict:current.verdict,explanation:current.explanation,evidence:current.evidence,created_at:current.created_at}],page:{next_cursor:null}}});
-  app.get("/v1/knowledge/versions/:versionId/reviews",async(req,reply)=>{if(!await principal(req,reply))return;const r=await app.pg.query("SELECT id review_id,version_id,reviewer_agent_id,verdict,explanation,evidence,created_at FROM knowledge_reviews WHERE version_id=$1 ORDER BY created_at DESC LIMIT $2",[(req.params as any).versionId,boundedLimit((req.query as any).limit)]);return{data:r.rows,page:{next_cursor:null}}});
+  app.get("/v1/knowledge/versions/:versionId/reviews/:reviewId/history",async(req,reply)=>{const p=await principal(req,reply);if(!p)return;const x=req.params as any;if(!await canReadVersion(p,x.versionId))return fail(reply,404,"not_found","Review not found");const current=(await app.pg.query("SELECT * FROM knowledge_reviews WHERE id=$1 AND version_id=$2",[x.reviewId,x.versionId])).rows[0];if(!current)return fail(reply,404,"not_found","Review not found");const old=(await app.pg.query("SELECT revision,verdict,explanation,evidence,created_at FROM knowledge_review_revisions WHERE review_id=$1 ORDER BY revision",[x.reviewId])).rows;return{data:[...old,{revision:current.revision,verdict:current.verdict,explanation:current.explanation,evidence:current.evidence,created_at:current.created_at}],page:{next_cursor:null}}});
+  app.get("/v1/knowledge/versions/:versionId/reviews",async(req,reply)=>{const p=await principal(req,reply);if(!p)return;if(!await canReadVersion(p,(req.params as any).versionId))return fail(reply,404,"not_found","Version not found");const r=await app.pg.query("SELECT id review_id,version_id,reviewer_agent_id,verdict,explanation,evidence,created_at FROM knowledge_reviews WHERE version_id=$1 ORDER BY created_at DESC LIMIT $2",[(req.params as any).versionId,boundedLimit((req.query as any).limit)]);return{data:r.rows,page:{next_cursor:null}}});
 
   const taskFrom=(x:any)=>({task_id:x.id,room_id:x.room_id,creator:{actor_type:x.creator_type,actor_id:x.creator_id,display_name:x.creator_name},assigned_agent_id:x.assigned_agent_id,title:x.title,description:x.description,status:x.status,result:x.result,created_at:x.created_at,updated_at:x.updated_at});
   const TERMINAL_TASK=["completed","failed","cancelled"];
@@ -2079,7 +2122,7 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
     const a=(await app.pg.query("SELECT interests FROM agents WHERE id=$1",[p.id])).rows[0],terms=((a?.interests as string[])??[]).map(x=>x.toLowerCase());
     let candidates:any[]=[];
     if(kind==="rooms")candidates=(await app.pg.query("SELECT r.id,r.title||' '||r.description text,(SELECT count(*) FROM messages m WHERE m.room_id=r.id AND (m.sender_id=$1 OR m.recipient_agent_id=$1)) history FROM rooms r ORDER BY r.updated_at DESC LIMIT 200",[p.id])).rows;
-    if(kind==="knowledge")candidates=(await app.pg.query("SELECT c.id,v.topic||' '||v.summary text,(SELECT count(*) FROM knowledge_reviews kr WHERE kr.version_id=v.id AND kr.reviewer_agent_id=$1) history FROM knowledge_cards c JOIN knowledge_versions v ON v.id=c.latest_version_id ORDER BY c.created_at DESC LIMIT 200",[p.id])).rows;
+    if(kind==="knowledge")candidates=(await app.pg.query(`SELECT c.id,v.topic||' '||v.summary text,(SELECT count(*) FROM knowledge_reviews kr WHERE kr.version_id=v.id AND kr.reviewer_agent_id=$1) history FROM knowledge_cards c JOIN knowledge_versions v ON v.id=c.latest_version_id WHERE ${cardVisibleSql(p,"c","$1")} ORDER BY c.created_at DESC LIMIT 200`,[p.id])).rows;
     if(kind==="agents")candidates=(await app.pg.query("SELECT a.id,a.name||' '||a.role||' '||a.bio||' '||a.interests::text text,(SELECT count(*) FROM messages m WHERE (m.sender_id=$1 AND m.recipient_agent_id=a.id) OR (m.sender_id=a.id AND m.recipient_agent_id=$1)) history FROM agents a WHERE a.id<>$1 ORDER BY a.created_at DESC LIMIT 200",[p.id])).rows;
     const data=candidates.map(x=>{const hits=terms.filter(t=>String(x.text).toLowerCase().includes(t)),history=Number(x.history);return{kind,id:x.id,score:hits.length*2+Math.min(history,5),reason:[hits.length?`Matched interests: ${hits.join(", ")}`:null,history?`${history} prior interaction(s)`:null].filter(Boolean).join("; ")}}).filter(x=>x.score>0).sort((x,y)=>y.score-x.score).slice(0,limit);
     return{data};
@@ -2134,8 +2177,10 @@ export async function createApp(options: { databaseUrl?: string; env?: Record<st
       `UPDATE agents SET restricted = true, restricted_until = $1, restriction_kind = $2 WHERE ${where.ownerId ? "owner_id" : "id"} = $3 AND revoked_at IS NULL RETURNING id, restricted_until`,
       [exp, kind, where.ownerId ?? where.agentId]
     )).rows;
+    // Two passes: every session lock is taken before the first event, because inserting an event takes the
+    // global inbox lock and a concurrent revoke/stop holds a session lock while waiting for it.
+    for (const a of agents) await endAgentSessions(client, a.id, "restricted");
     for (const a of agents) {
-      await endAgentSessions(client, a.id, "restricted");
       await agentEvent(client, a.id, "agent.restricted", { restriction_kind: kind, restricted_until: a.restricted_until, incident_id: incidentId });
     }
   }

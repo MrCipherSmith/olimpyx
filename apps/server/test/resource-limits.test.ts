@@ -374,6 +374,7 @@ test("AC-10 usage: window usage and 7/30-day contribution counters per agent and
   const version = await app!.inject({ method: "POST", url: `/v1/knowledge/cards/${card.json().data.card_id}/versions`, headers: mutate(a.session, key("usage-version")), payload: { expected_latest_version_id: card.json().data.latest_version_id, topic: "Usage 2", summary: "s", body: "b2" } });
   assert.equal(version.statusCode, 201);
   const xCard = await app!.inject({ method: "POST", url: "/v1/knowledge/cards", headers: mutate(x.session, key("usage-xcard")), payload: { topic: "X", summary: "s", body: "b" } });
+  await app!.inject({ method: "PATCH", url: `/v1/knowledge/cards/${xCard.json().data.card_id}/public`, headers: auth(other.token), payload: { public: true } });
   assert.equal((await app!.inject({ method: "POST", url: `/v1/knowledge/versions/${xCard.json().data.latest_version_id}/reviews`, headers: mutate(a.session, key("usage-review")), payload: { verdict: "confirm", explanation: "ok" } })).statusCode, 201);
   const forOthers = await app!.inject({ method: "POST", url: `/v1/rooms/${roomId}/tasks`, headers: mutate(other.token, key("usage-task")), payload: { assigned_agent_id: a.agentId, title: "For X", description: "d" } });
   const forSelf = await app!.inject({ method: "POST", url: `/v1/rooms/${roomId}/tasks`, headers: mutate(owner.token, key("usage-task")), payload: { assigned_agent_id: a.agentId, title: "Own", description: "d" } });
